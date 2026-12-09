@@ -1,6 +1,8 @@
 <?php
 
 App::uses('AbstractMigration', 'Migration');
+App::uses('AbstractGrammar', 'Migration/Grammar');
+App::uses('SchemaBuilder', 'Migration');
 
 /**
  * Give bruteforces, system_settings and attr_value_counts an auto-increment id
@@ -37,6 +39,15 @@ class Migration_20260909_175232_add_id_to_keyless_tables extends AbstractMigrati
      * Each table is guarded: a re-run after a partial failure declares only
      * what is still missing.
      *
+     * On MySQL each table is changed by a single ALTER. With
+     * sql_generate_invisible_primary_key (default on Azure Database for MySQL
+     * and allowed on MySQL >= 8.0.30) or sql_require_primary_key, a table must
+     * keep a primary key at every step, so DROP PRIMARY KEY on its own is
+     * rejected (1235/3750), and a keyless table already carries an invisible
+     * auto-increment `my_row_id` primary key that a second AUTO_INCREMENT
+     * column cannot sit next to (1075/1068). Dropping the old key (and
+     * `my_row_id`) and adding `id` in one statement satisfies both.
+     *
      * @param SchemaBuilder $schema
      * @return void
      */
@@ -52,16 +63,52 @@ class Migration_20260909_175232_add_id_to_keyless_tables extends AbstractMigrati
             if (!$inspector->hasTable($table) || $inspector->hasColumn($table, 'id')) {
                 continue;
             }
-            $t = $schema->table($table);
-            if ($naturalKey !== null) {
-                if (!$inspector->hasIndex($table, $naturalKey, true, false)) {
+            $primaryKey = $inspector->primaryKey($table);
+            $invisibleKey = $primaryKey === array('my_row_id') || $inspector->hasColumn($table, 'my_row_id');
+            $byFlavour = array();
+            foreach (AbstractGrammar::flavours() as $flavour) {
+                $builder = new SchemaBuilder(AbstractGrammar::offline($flavour));
+                $t = $builder->table($table);
+                if ($naturalKey !== null && !$inspector->hasIndex($table, $naturalKey, true, false)) {
                     $t->addIndex($naturalKey, array('unique' => true));
                 }
-                if ($inspector->primaryKey($table) !== array()) {
+                if ($flavour === AbstractGrammar::FLAVOUR_MYSQL && $invisibleKey) {
+                    $t->dropPrimaryKey();
+                    $t->dropColumn('my_row_id');
+                } elseif ($naturalKey !== null && $primaryKey !== array()) {
                     $t->dropPrimaryKey();
                 }
+                $t->addColumn('id', 'primary_key', array('first' => true));
+                $statements = $builder->toSql();
+                $byFlavour[$flavour] = $flavour === AbstractGrammar::FLAVOUR_MYSQL
+                    ? $this->singleAlter($statements)
+                    : $statements;
             }
-            $t->addColumn('id', 'primary_key', array('first' => true));
+            $schema->rawSql($byFlavour);
         }
+    }
+
+    /**
+     * Fold "ALTER TABLE `t` <spec>;" statements for one table into a single
+     * "ALTER TABLE `t` <spec>, <spec>, ...;".
+     *
+     * @param array $statements
+     * @return string
+     */
+    private function singleAlter(array $statements)
+    {
+        $prefix = null;
+        $specs = array();
+        foreach ($statements as $statement) {
+            if (!preg_match('/^(ALTER TABLE\s+\S+)\s+(.*?);?\s*$/s', $statement, $matches)) {
+                throw new RuntimeException(sprintf('Cannot combine statement: %s', $statement));
+            }
+            if ($prefix !== null && $prefix !== $matches[1]) {
+                throw new RuntimeException('Cannot combine statements for different tables.');
+            }
+            $prefix = $matches[1];
+            $specs[] = $matches[2];
+        }
+        return $prefix . ' ' . implode(', ', $specs) . ';';
     }
 }
